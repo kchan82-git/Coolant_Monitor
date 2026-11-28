@@ -1,7 +1,7 @@
 /**************************************************************************/
 /* Coolant_Monitor.ino */
 /* 
-/* (c) 2025 Kevin Chan
+/* (c) 2026 Kevin Chan
 /*
 /* This is a sketch that uses a capacitive water sensor (XKC-Y25-V) to monitor the coolant level in the 
 /* reservoir of a vehicle, and sound an alarm if the reservior runs low, acting as a pre-emptive 
@@ -11,6 +11,7 @@
 /*
 /* This sketch is designed to issue a three-short-beep initialisation when power is first switched on,
 /* after performing a self-test routine and initial check that the coolant level is fine
+/* If the self-test fails at startup, a 10 sec long tone will be played, followed by the alarm
 /*
 /* If the alarm is triggered, an LED will flash and alarm will be sounded until the 
 /* issue is fixed (or the power switched off to the circuit) 
@@ -74,10 +75,13 @@ const unsigned long ALARM_INTERVAL = 200;
 const unsigned long STARTUP_BEEP_INTERVAL = 200;
 
 /* Sensor sampling interval in milliseconds */
-const unsigned long SENSOR_CHECK_INTERVAL = 250;
+const unsigned long SENSOR_CHECK_INTERVAL = 600;
 
-/* Number of consecutive readings required to confirm a change. Default is 5 */
-const uint8_t SENSOR_CONFIRM_COUNT = 5;
+/* Number of consecutive readings required to confirm a change. Default is 3 */
+const uint8_t SENSOR_CONFIRM_COUNT = 4;
+
+/* Timeout interval to wait for USB serial port connection in milliseconds */
+const unsigned long SERIAL_PORT_TIMEOUT = 10000;
 
 
 // Include WiFi library so that we can explicitly disable the WiFi module, to save power
@@ -137,10 +141,18 @@ void setup() {
     Serial.begin(115200);
     delay(500);
     DEBUG_PRINTLN("Coolant Level Sensor Initializing...");
-    while (!Serial) {   // for ESP32-C3 Super Mini
-      ; // wait for serial to connect (USB CDC needs this)
+    unsigned long serialStartTime = millis();
+    while (!Serial && (millis() - serialStartTime < SERIAL_PORT_TIMEOUT)) {
+    // required for ESP32-C3 Super Mini to get ready for access to USB serial port; wait for serial to connect (USB CDC needs this)
+      delay(10);
     }
-    Serial.flush(); // clear any buffered data  
+    if (Serial) {
+      DEBUG_PRINTLN("USB Serial Port connected");
+      Serial.flush(); // clear any buffered data
+    }
+    else {
+      DEBUG_PRINTLN("Error connecting to USB Serial Port");
+    }
   #endif
  
   // Perform startup self-test
