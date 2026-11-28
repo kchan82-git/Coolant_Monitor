@@ -20,10 +20,10 @@
 // On-board LED ON state will either be HIGH (0x1) or LOW (0x1) depending on board type
 // For ESP32-WROOM, ON is HIGH, whereas ESP32-C3 Super MINI, ON is LOW
 // Uncomment the correct definition for your board
-#define LED_ON 0x0    // for ESP32-C3
-#define LED_OFF 0x1   // for ESP32-C3
-//#define LED_ON 0x1    // for ESP32-WROOM
-//#define LED_OFF 0x0   // for ESP32-WROOM
+#define INT_LED_ON 0x0    // for ESP32-C3
+#define INT_LED_OFF 0x1   // for ESP32-C3
+//#define INT_LED_ON 0x1    // for ESP32-WROOM
+//#define INT_LED_OFF 0x0   // for ESP32-WROOM
 
 
 // Needed for USB serial debugging 
@@ -32,11 +32,25 @@
 #endif
 #define ARDUINO_USB_CDC_ON_BOOT 1
 
+
+/***/
+/*** DEBUG CONFIGURATION ***/
+/***/
+//#define DEBUG // Enable debug mode - comment out in production use
+
+#ifdef DEBUG
+  #define DEBUG_PRINT(x)   Serial.print(x)
+  #define DEBUG_PRINTLN(x) Serial.println(x)
+#else
+  #define DEBUG_PRINT(x)
+  #define DEBUG_PRINTLN(x)
+#endif
+
+
 /***/
 /*** INITIALISE CONSTANTS ***/
 /***/
 
-#define DEBUG // Enable debug mode - comment out in production use
 
 /* GPIO PIN for the XKC-Y25-V sensor */
 const uint8_t WATER_SENSOR_GPIO_PIN = 4;
@@ -50,14 +64,21 @@ const uint8_t INTLED_GPIO_PIN = 8;
 /* GPIO PIN for the BUZZER */
 const uint8_t BUZZER_GPIO_PIN = 21;
 
-/* Duration in milliseconds to sleep between looping */
-const unsigned long SLEEP_DELAY_MILLISECONDS = 500; 
-
-/* Duration in milliseconds that the LED will flash when alarm is triggered */
-const unsigned long LED_FLASH_INTERVAL_MILLISECONDS = 200; 
-
 /* Duration in milliseconds that the LED will remain ON when ERROR condition. Default is 10 sec */
-const unsigned long LED_ERROR_DELAY_MILLISECONDS = 10000; 
+const unsigned long STARTUP_ERROR_DURATION = 10000; 
+
+/* Alarm flash/beep interval in milliseconds */
+const unsigned long ALARM_INTERVAL = 200;
+
+/* Startup beep duration in milliseconds */
+const unsigned long STARTUP_BEEP_INTERVAL = 200;
+
+/* Sensor sampling interval in milliseconds */
+const unsigned long SENSOR_CHECK_INTERVAL = 250;
+
+/* Number of consecutive readings required to confirm a change. Default is 5 */
+const uint8_t SENSOR_CONFIRM_COUNT = 5;
+
 
 // Include WiFi library so that we can explicitly disable the WiFi module, to save power
 // Depending on the board type, cannot guarantee the WiFi module is off, even if not referenced otherwise
@@ -68,9 +89,30 @@ const unsigned long LED_ERROR_DELAY_MILLISECONDS = 10000;
 /*** INITIALISE STARTUP VALUES ***/
 /***/
 
-int coolantLevel = LOW;   // intialise sensor as no water detected (LOW)
-bool alarmStateTriggered = false; // set alarm state to off
+//int coolantLevel = LOW;   // intialise sensor as no water detected (LOW)
+bool alarmStateTriggered = false; // set state that alarm has been triggered to off
+bool alarmOutputOn = false; // set state of alarm output to off 
+uint8_t lowReadings = 0;
+uint8_t highReadings = 0;
+unsigned long lastSensorCheck = 0;
+unsigned long lastAlarmToggle = 0;
 
+
+
+/***/
+/*** FUNCTION DECLARATIONS  ***/
+/***/
+bool performSelfTest();
+void checkCoolantLevel();
+void triggerAlarm();
+void setIndicators(bool state);
+void startupSuccess();
+void startupError();
+
+
+/**************************************************************************
+  SETUP
+**************************************************************************/
 void setup() {
   // put your setup code here, to run once:
   
@@ -78,82 +120,178 @@ void setup() {
   WiFi.mode(WIFI_OFF);
   WiFi.disconnect(true);  // clears previous connections and reduces background activity
 
-  // Sets GPIO pins state as input or output as required
+  // Configure GPIO pins state as input or output as required
   pinMode (WATER_SENSOR_GPIO_PIN, INPUT_PULLDOWN);
   pinMode (INTLED_GPIO_PIN, OUTPUT);
   pinMode (EXTLED_GPIO_PIN, OUTPUT);
   pinMode (BUZZER_GPIO_PIN, OUTPUT);
-  // Ensure all output pins start as LOW or LED_OFF as required
-  digitalWrite(INTLED_GPIO_PIN, LED_OFF);
-  digitalWrite(EXTLED_GPIO_PIN, LED_OFF);
-  digitalWrite(BUZZER_GPIO_PIN, LOW);
+
+  // Ensure LED and buzzer GPIO outputs are initially OFF
+  setIndicators(false);
   delay(100);
 
+  // Configure serial debugging
   #ifdef DEBUG
-    // Configure serial port
     Serial.end();
     delay(100);
     Serial.begin(115200);
+    delay(500);
+    DEBUG_PRINTLN("Coolant Level Sensor Initializing...");
     while (!Serial) {   // for ESP32-C3 Super Mini
       ; // wait for serial to connect (USB CDC needs this)
     }
-    Serial.flush(); // clear any buffered data
-    Serial.println("Coolant Level Sensor Initializing...");
+    Serial.flush(); // clear any buffered data  
   #endif
-
-  if (performSelfTest() == false) {
-    // throw an error if the startup initialisation fails or no coolant at startup
-    delay (LED_ERROR_DELAY_MILLISECONDS);
-    triggerAlarm();
+ 
+  // Perform startup self-test
+  if (performSelfTest()) {
+    DEBUG_PRINTLN("Self-Test: PASSED");
+    startupSuccess();
   }
-  
+  else {
+    // throw an error if the startup initialisation fails or no coolant at startup
+    DEBUG_PRINTLN("Self-Test: FAILED");
+    
+    // Trigger startup error alarm
+    startupError();
+    
+    // Set normal coolant alarm afterwards
+    alarmStateTriggered = true;
+  }
+
+  lastSensorCheck = millis();
+  lastAlarmToggle = millis();  
 }
+
+
+/**************************************************************************
+  MAIN LOOP
+**************************************************************************/
 
 void loop() {
   // put your main code here, to run repeatedly:
-  
-  delay (SLEEP_DELAY_MILLISECONDS);
-  if (checkCoolantLevel() == false) {
-    triggerAlarm();
+
+  unsigned long currentMillis = millis();
+
+  // Check coolant sensor at regular intervals
+  if (currentMillis - lastSensorCheck >= SENSOR_CHECK_INTERVAL) {
+
+    lastSensorCheck = currentMillis;
+
+    checkCoolantLevel();
+
   }
 
-  delay (SLEEP_DELAY_MILLISECONDS); 
-
+  // Run alarm independently of sensor checking
+  triggerAlarm();
+  
 }
 
-bool checkCoolantLevel () {
+
+void setIndicators(bool state) {
 /*
- * This function performs a point-in-time check of the coolant level from the sensor
+ * This function sets the LED and Buzzer GPIO pins to either ON or OFF, depending on the state passed to it.
+ * If TRUE is passed, the pins will be set to ON
+ * If FALSE is passed, the pins will be set to OFF
  * @return TRUE if coolant level is fine, FALSE if coolant is low (and therefore should trigger alarm)
  *  
 */
-  coolantLevel = digitalRead(WATER_SENSOR_GPIO_PIN);  // read current coolant level from sensor
 
-  if (coolantLevel == HIGH) {           // coolant detected OK
-    #ifdef DEBUG
-      Serial.println("Coolant level OK");
-    #endif
+  digitalWrite(INTLED_GPIO_PIN,
+               state ? INT_LED_ON : INT_LED_OFF);
 
-    alarmStateTriggered = false;
-    return true;    
+  digitalWrite(EXTLED_GPIO_PIN,
+               state ? HIGH : LOW);
+
+  digitalWrite(BUZZER_GPIO_PIN,
+               state ? HIGH : LOW);
+}
+
+void checkCoolantLevel () {
+/*
+ * This function performs a point-in-time check of the coolant level from the sensor
+ *  
+*/
+  int coolantLevel = digitalRead(WATER_SENSOR_GPIO_PIN);  // read current coolant level from sensor
+
+  // print every individual sensor reading in DEBUG mode
+  DEBUG_PRINT("Coolant level: ");
+  DEBUG_PRINTLN(coolantLevel == HIGH ? "OK" : "LOW");
+
+  if (coolantLevel == HIGH) {
+    // coolant detected OK
+    lowReadings = 0;
+
+    if (highReadings < SENSOR_CONFIRM_COUNT) {
+      highReadings++;
+    }
+
+    // If alarm has been previously triggered, reset to OK state
+    if (highReadings >= SENSOR_CONFIRM_COUNT) {
+      if (alarmStateTriggered) {
+        DEBUG_PRINTLN("Coolant Level restored - Alarm cleared");
+      }
+    alarmStateTriggered = false; // reset triggered state
+    }
   }
-  else if (coolantLevel == LOW) {       // coolant level LOW
-    #ifdef DEBUG
-      Serial.println("Coolant level LOW");
-    #endif
 
-    alarmStateTriggered = true;
-    return false;
-  }
-  else {                                // ERROR condition
-    #ifdef DEBUG
-      Serial.println("Error reading Coolant Level");
-    #endif
-  
-    return false;
+  else {
+    // Coolant level is LOW
+    highReadings = 0;
+
+    if (lowReadings < SENSOR_CONFIRM_COUNT) {
+      lowReadings++;
+    }
+
+    // Confirm low coolant condition
+    if (lowReadings >= SENSOR_CONFIRM_COUNT) {
+      if (!alarmStateTriggered) {
+        DEBUG_PRINTLN("WARNING: Coolant level LOW!");
+      }
+      alarmStateTriggered = true; // set state to alarm triggered
+    }
+
   }
   
 } 
+
+
+void startupSuccess() {
+/*
+ * This function gives three short beeps/LED flashes to signal all is OK 
+*/  
+  DEBUG_PRINTLN("Startup: System OK");
+
+  // Three short confirmation beeps
+  for (uint8_t count = 0; count < 3; count++) {
+
+    setIndicators(true);
+    delay(STARTUP_BEEP_INTERVAL);
+
+    setIndicators(false);
+    delay(STARTUP_BEEP_INTERVAL);
+
+  }
+}
+
+void startupError() {
+/*
+ * This function lets of a long beep/LED flash to signal initial startup error 
+*/ 
+   DEBUG_PRINTLN("STARTUP ERROR: Coolant level LOW!");
+
+  // Activate LEDs and buzzer
+  setIndicators(true);
+
+  // Maintain error indication for 10 seconds
+  delay(STARTUP_ERROR_DURATION);
+
+  // Turn off LEDs and buzzer
+  setIndicators(false);
+
+  DEBUG_PRINTLN("Startup error indication completed");
+}
+
 
 bool performSelfTest () {
 /*
@@ -164,55 +302,49 @@ bool performSelfTest () {
  * @return TRUE if self-test returns fine, FALSE if self-test fails
  *  
 */
-  #ifdef DEBUG
-    Serial.println("Self-Test: Initialization");
-    Serial.print("Coolant Level Pin: ");
-    Serial.println(coolantLevel);
-  #endif
+  DEBUG_PRINTLN("Self-Test: Initialization");
 
-  if (checkCoolantLevel() == true) {
-    // coolant level is OK
-    // Blink LED and sound buzzer 3 times if all is OK
-    for (int count = 0; count < 3; ++count) {
-      digitalWrite(INTLED_GPIO_PIN, LED_ON);
-      digitalWrite(EXTLED_GPIO_PIN, LED_ON);
-      digitalWrite(BUZZER_GPIO_PIN, HIGH);
-      delay(LED_FLASH_INTERVAL_MILLISECONDS);
-      digitalWrite(INTLED_GPIO_PIN, LED_OFF);
-      digitalWrite(EXTLED_GPIO_PIN, LED_OFF);
-      digitalWrite(BUZZER_GPIO_PIN, LOW);
-      delay(LED_FLASH_INTERVAL_MILLISECONDS);
+  //// Take three readings to confirm coolant level
+  for (uint8_t count = 0; count < SENSOR_CONFIRM_COUNT; count++) {
+
+    int sensorReading = digitalRead(WATER_SENSOR_GPIO_PIN);
+
+    DEBUG_PRINT("Sensor Reading: ");
+    DEBUG_PRINTLN(sensorReading);
+
+    if (sensorReading != HIGH) {
+      return false;
     }
-    return true;
-  }
-  else {
-    // error checking coolant or level is LOW
-    #ifdef DEBUG
-      Serial.println("Self-Test: Failed");
-    #endif
 
-    // Blink LED and sound buzzer one long beep and flash indicting ERROR
-    digitalWrite(INTLED_GPIO_PIN, LED_ON);
-    digitalWrite(EXTLED_GPIO_PIN, LED_ON);
-    digitalWrite(BUZZER_GPIO_PIN, HIGH);
-    delay(LED_ERROR_DELAY_MILLISECONDS);
-    digitalWrite(INTLED_GPIO_PIN, LED_OFF);
-    digitalWrite(EXTLED_GPIO_PIN, LED_OFF);
-    digitalWrite(BUZZER_GPIO_PIN, LOW);
-    return false;
+    delay(SENSOR_CHECK_INTERVAL);
   }
+
+  return true;
 }
 
-void triggerAlarm() {
-  alarmStateTriggered = true;
 
-  // Blink LED and sound buzzer indicating ALARM
-  digitalWrite(INTLED_GPIO_PIN, LED_ON);
-  digitalWrite(EXTLED_GPIO_PIN, LED_ON);
-  digitalWrite(BUZZER_GPIO_PIN, HIGH);
-  delay(LED_FLASH_INTERVAL_MILLISECONDS);
-  digitalWrite(INTLED_GPIO_PIN, LED_OFF);
-  digitalWrite(EXTLED_GPIO_PIN, LED_OFF);
-  digitalWrite(BUZZER_GPIO_PIN, LOW);
-  delay(LED_FLASH_INTERVAL_MILLISECONDS);  
+void triggerAlarm() {
+/*
+ * This function performs the actions when the alarm has been triggered, which are the buzzes and LED flashes
+ *  
+*/
+  unsigned long currentMillis = millis();
+
+  if (alarmStateTriggered) {
+    // Toggle alarm output at regular intervals
+    if (currentMillis - lastAlarmToggle >= ALARM_INTERVAL) {
+      lastAlarmToggle = currentMillis;
+      alarmOutputOn = !alarmOutputOn;
+      setIndicators(alarmOutputOn);
+    }
+  }
+
+  else {
+    // Ensure all alarm outputs are OFF
+    if (alarmOutputOn) {
+      alarmOutputOn = false;
+      setIndicators(false);
+    }
+  }
+
 }
